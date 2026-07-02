@@ -48,9 +48,9 @@ The overlay automatically follows the viewer's Twitch **light/dark theme**.
 
 ## For Viewers
 
-Viewers will need to open the ITGStats view on the stream and "accept" the testing conditions until the extension is approved by Twitch.
+The ITGStats extension has been officially released and no longer requires the "accept" click!
 
-Once you have accepted, you will see the "ITG Stats" pill shaped marker pop up (seen just below the "Live" icon on the stream). 
+You will see the "ITG Stats" pill shaped marker pop up (seen just below the "Live" icon on the stream) as soon as the player connects to the server from their game. 
 You can interact with the extension from there.
 
 <img width="1202" height="785" alt="image" src="https://github.com/user-attachments/assets/fe3bb652-5683-4b68-9971-3f4abdb040b5" />
