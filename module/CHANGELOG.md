@@ -29,13 +29,57 @@ Requires ITGmania ≥ 1.2.0 and Simply Love ≥ 5.8.1.
 | Resilient networking: native auto-reconnect with backoff, bounded outbound queue, and dormancy on a bad/revoked key or a persistent rejection loop | 0.1.0 |
 | Works in ITG, FA+, and Casual modes (Casual omits EX score and detailed evaluation data) | 0.1.0 |
 | Live in-progress score reports your **EX score** when *Display EX Score* is on, matching your on-screen number | 0.1.1 |
+| Autoplay detection: a song watched under autoplay is flagged so the overlay can dim it and leave it out of your session average — read per side and per attempt | 0.2.0 |
+| Course & marathon support: every song in a course streams as its own play with per-song score, EX, grade, and judgments, plus the running course total at each song's start and end, and one whole-course evaluation detail (timing offsets + per-column judgments) at the end (ITG and FA+ modes) | 0.2.0 |
+| Tournament mode: `TournamentKey=` joins the machine into an event-wide score feed; optional `MachineId=` label (defaults to the machine profile's ID) | 0.2.0 |
 
 ---
 
 ## [Unreleased]
 
-### No Unreleased Changes
+### Added
+- Autoplay detection. When a chart is watched under **autoplay** instead of played, the
+  module now flags that play so the overlay can dim it and leave it out of your session
+  average. It's read for each side and for each attempt: if you watch a song with autoplay
+  on, then restart and play it for real, the finished play counts as a normal human play.
+- **Course & marathon support.** Playing a course no longer goes untracked: every song in
+  the course streams to the overlay as its own play, with a per-song score, EX score,
+  grade, and judgment counts derived at each song transition, plus the **running course
+  total** carried at each song's start and end so viewers can follow the whole course.
+  Backing out mid-course closes out only the song you were on. Works in ITG and FA+ modes
+  (Casual mode has no course play). At the end of a course the module also sends one
+  **whole-course** evaluation detail (the timing offsets and per-column judgments that span
+  the whole course) so the overlay's course header opens a course-wide breakdown; the
+  individual songs inside a course still have no per-song detail view, because the game
+  keeps that data only for the course as a whole (so the density graph and stream breakdown
+  are omitted there). On **random courses** the running course *EX* total is left out: the game keeps no step totals for a
+  course it re-rolls every play (its own evaluation screen shows EX 0.00 there) — per-song
+  EX scores and the running ITG total still work. The `Debug=true` connection indicator
+  also appears on the course wheel, and picking courses right after boot connects the same
+  way the regular song wheel does.
+- **Tournament mode.** Add `TournamentKey=` to `itgstats.ini` (get a key from the event
+  organizer, or request one on the stats server's tournament page) and your machine's
+  plays join the event's combined score feed and leaderboard — on top of your own
+  channel's overlay, which is unchanged. Set `ShareProfileNames=1` too: tournament scores
+  are grouped by player profile name. An optional `MachineId=` line gives your cab a
+  label (like `LEFT-CAB`); leave it out and the machine profile's ID is used. A wrong,
+  not-yet-approved, or expired tournament key never breaks your normal streaming — the
+  module just carries on channel-only, and the extension's Configure page shows why.
 
+### Changed
+- The live score now tells the extension **which scoring system it's in** (EX vs ITG). When
+  you play with Simply Love's *Display EX Score* on, the overlay labels your live score "EX"
+  so it matches your game screen. A finished song always shows both your ITG and EX
+  percentages. Decided per player; if you use the standard ITG score nothing changes.
+
+### Fixed
+- The sample `itgstats.ini` (and the ini examples in the docs) no longer show `#` comments
+  on the same line as a setting. The game's ini parser keeps everything after `=` as the
+  value, so copying the old sample corrupted settings — `ShareProfileNames` silently read
+  as off, and the placeholder `TournamentKey=itgt_` line sent a garbage tournament key
+  (which a pre-0.2.0 stats server rejects outright, sending the module dormant). Comments
+  now sit on their own lines, and the optional keys ship commented out. If you copied an
+  older example, remove any text after a value and delete placeholder lines.
 
 ## [0.1.2] — 2026-06-23
 
@@ -50,10 +94,6 @@ Requires ITGmania ≥ 1.2.0 and Simply Love ≥ 5.8.1.
   exist; rename your file whenever it's convenient.
 - The on-screen status indicator and messages now read **`ITGStats:`** instead of
   `TwitchStats:`.
-- The live score now tells the extension **which scoring system it's in** (EX vs ITG). When
-  you play with Simply Love's *Display EX Score* on, the overlay labels your live score "EX"
-  so it matches your game screen. A finished song always shows both your ITG and EX
-  percentages. Decided per player; if you use the standard ITG score nothing changes.
 
 ## [0.1.1] — 2026-06-16
 
