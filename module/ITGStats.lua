@@ -1,6 +1,6 @@
 -- ITGStats.lua -- drop-in Simply Love module streaming live session stats to the
 --
--- For use with ITGStats extension v0.1.0 on Twitch
+-- For use with ITGStats extension v0.1.0+ on Twitch
 --
 -- Install: copy into Themes/Simply Love/Modules/, put your key in Save/itgstats.ini
 -- (copy it from the extension config page), and add the stats host to
