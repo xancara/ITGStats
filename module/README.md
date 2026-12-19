@@ -3,7 +3,7 @@
 Streams live session stats from ITGmania to the ITG Stats Twitch extension backend.
 One self-contained file; nothing secret lives in it.
 
-**Requires:** ITGmania ≥ 1.2.0, Simply Love ≥ 5.8.1 ([why](../docs/RESEARCH.md#1-chosen-minimum-versions-decision)).
+**Requires:** ITGmania ≥ 1.2.0, Simply Love ≥ 5.8.1 ([why](https://github.com/xancara/ITGStats/wiki/Overview#requirements)).
 
 ## Install (streamer)
 
@@ -81,5 +81,17 @@ transition — but no per-song evaluation detail view, since the game only keeps
 for the course as a whole. On **random courses** the running course EX total is omitted
 (the game keeps no step totals for a course it re-rolls each play; its own eval screen
 shows EX 0.00 there) — per-song EX and the running ITG total still work. Casual game mode sends scores but no per-play detail (Simply
-Love doesn't track offsets there). Non-ASCII titles/names are truncated bytewise at
+Love doesn't track offsets there). **Very long songs** (marathons / full-length charts — the
+longest run several hours) send a **sample** of the scatter's hit dots — one point per note
+adds up to hundreds of thousands, too many to send in full — so the judgment scatter is a
+little less dense than the in-game graph. Everything else stays exact: the histogram and the
+timing figures (mean, median, standard deviation, worst hit) are computed from a full count
+of every hit, and the density graph averages each group of measures rather than skipping
+them, so a repeating burst pattern still reads as one. Every miss is always kept, so the red
+miss markers still match the miss count. (A marathon with thousands of misses is the one
+exception: past a few thousand, the markers are thinned evenly across the song so they still
+fit, and the hit dots are dropped instead.) **In non-event mode** a long song eats more than
+one stage — a marathon counts as three — so the game can reach "game over" right after it
+and the module correctly ends the session there, starting a fresh one at the next wheel;
+that is the game's stage budget, not a dropped connection. Non-ASCII titles/names are truncated bytewise at
 protocol limits — a rare multi-byte character may be clipped at the boundary.

@@ -272,22 +272,36 @@ local function QueuePush(msgType, body)
 	end
 end
 
+local MAX_FRAME_BYTES = 4096 -- EBS schema.ts MAX_MESSAGE_BYTES
+local MAX_DETAIL_FRAME_BYTES = 524288 -- 512 KB; keep in sync with EBS schema.ts MAX_DETAIL_BYTES
+
 local function Encode(msgType, data)
 	return JsonEncode({ v = PROTOCOL_VERSION, type = msgType, ts = math.floor(Clock()), data = data }, true)
 end
 
+-- Returns the encoded frame when it was sent or queued (nil when dropped), so a caller
+-- can keep it for an exact re-send (song_start on reconnect, see the Open handler).
 local function Emit(msgType, data)
 	if dormant or not config then
-		return
+		return nil
 	end
 	local body = Encode(msgType, data)
+	local cap = (msgType == "song_detail") and MAX_DETAIL_FRAME_BYTES or MAX_FRAME_BYTES
+	if #body > cap then
+		-- The EBS rejects a frame over this cap (schema.ts parseMessage), so sending it only
+		-- risks the socket for nothing. Drop it here. (Long-chart song_detail can blow the
+		-- 512 KB cap: one offset entry per note -- restored by downsampling, see MapOffsets.)
+		Log("drop oversized " .. msgType .. " frame: " .. #body .. " bytes (cap " .. cap .. ")")
+		return nil
+	end
 	if connected and ws then
 		if ws:Send(body) then
-			return
+			return body
 		end
 		connected = false -- failed send: treat as disconnected, queue it
 	end
 	QueuePush(msgType, body)
+	return body
 end
 
 -- ------------------------------------------------------------------------
@@ -343,6 +357,7 @@ local function StartSession()
 		restartTotals = {},
 	}
 	current = nil
+	Log("DIAG session start id=" .. tostring(session.id):sub(1, 8))
 	Emit("session_start", SessionStartData())
 end
 
@@ -397,6 +412,7 @@ local function EndSession(reason)
 	if not session then
 		return
 	end
+	Log("DIAG session end reason=" .. tostring(reason) .. " id=" .. tostring(session.id):sub(1, 8))
 	EmitSummary()
 	Emit("session_end", { reason = reason })
 	session, current = nil, nil
@@ -431,6 +447,30 @@ local DORMANT_REASONS = {
 	["unsupported protocol version"] = "this module version is too old. Download the latest ITGStats.lua from the ITGStats Github",
 }
 
+-- Reconnect: re-announce the song still being played. If the EBS restarted, it lost
+-- all state, and without its song_start every progress frame for the rest of the song
+-- is ignored (progress only updates an existing in-progress row) -- an hour-long song
+-- would show nothing until it ends. Re-sends the original frame byte for byte. If the
+-- EBS kept its state, the duplicate play number just replaces the same in-progress row
+-- (EBS + overlay rule), and the next progress frame restores the live counts. Skipped
+-- when that song_start is still waiting in the queue (it is about to be sent anyway).
+-- The restart count is re-applied after it: song_start resets the row's restarts to 0.
+local function ResendCurrentSong()
+	if not current or current.completed or not current.startBody then
+		return
+	end
+	for _, item in ipairs(queue) do
+		if item.body == current.startBody then
+			return
+		end
+	end
+	Log("DIAG reconnect: re-sending song_start play=" .. tostring(current.play))
+	ws:Send(current.startBody)
+	if (current.restartCount or 0) > 0 then
+		ws:Send(Encode("song_restart", { songId = current.topSongId, restartCount = current.restartCount }))
+	end
+end
+
 local function OnSocketMessage(msg)
 	if dormant then
 		return
@@ -441,6 +481,7 @@ local function OnSocketMessage(msg)
 		connected = true
 		authFailures = 0
 		lastOpenClock = Clock()
+		Log("DIAG ws open")
 		-- hello first, then a fresh session_start, then the queued backlog
 		local helloBody = {
 			apiKey = config.apiKey,
@@ -460,6 +501,7 @@ local function OnSocketMessage(msg)
 		ws:Send(Encode("hello", helloBody))
 		if session then
 			ws:Send(Encode("session_start", SessionStartData()))
+			ResendCurrentSong()
 		end
 		local pending = queue
 		queue = {}
@@ -472,6 +514,7 @@ local function OnSocketMessage(msg)
 	elseif kind == "Close" then
 		connected = false
 		local reason = tostring(msg.reason or "")
+		Log("DIAG ws close reason='" .. reason .. "' lived=" .. tostring(lastOpenClock and math.floor(Clock() - lastOpenClock) or -1) .. "s")
 		if reason == "superseded by newer connection" then
 			-- another machine took over this channel: stop quietly
 			GoDormant("superseded by a newer connection", true)
@@ -667,12 +710,18 @@ local function CourseBaseline(pn)
 	b.actual = pss:GetActualDancePoints()
 	b.possible = pss:GetCurrentPossibleDancePoints()
 	b.ex = SnapshotExCounts(pn)
+	-- Stage-cumulative fail flag at entry start: a course is ONE stage, so pss:GetFailed()
+	-- latches for the rest of the course once any song fails. Snapshot it so FinalizeCourseEntry
+	-- can report per-entry failed = failed-during-THIS-entry (delta), like every other stat.
+	b.failed = pss:GetFailed() and true or false
 	return b
 end
 
 -- Per-entry EX, computed manually: CalculateExScore's total_possible is the whole
 -- Trail's in course mode, so delta counts can't be passed to it (R 15d). Mirrors SL
--- exactly -- SL.ExWeights, the NoMines adjustment, and floor-to-2dp rounding.
+-- exactly -- SL.ExWeights, the NoMines adjustment, and floor-to-2dp rounding. Also returns
+-- the raw earned/possible EX points so the run can accumulate a cumulative course EX from
+-- per-entry radars (valid for every course type, unlike trail-wide CalculateExScore).
 local function CourseEntryEx(pn, exDelta, totals)
 	local weights = SL.ExWeights
 	if type(weights) ~= "table" then
@@ -694,7 +743,7 @@ local function CourseEntryEx(pn, exDelta, totals)
 	if ok and noMines then
 		points = points + totals.mines * (weights.HitMine or -1)
 	end
-	return math.max(0, math.floor(points / possible * 10000) / 100)
+	return math.max(0, math.floor(points / possible * 10000) / 100), points, possible
 end
 
 -- Live per-entry percent for progress frames: deltas against the entry baseline (the
@@ -743,7 +792,7 @@ local function FinalizeCourseEntry()
 					local dActual = pss:GetActualDancePoints() - base.actual
 					score = Round(math.max(0, math.min(100, dActual / dPossible * 100)), 2)
 				end
-				local failed = pss:GetFailed() and true or false
+				local failed = (pss:GetFailed() and not base.failed) and true or false
 				local out = {
 					score = score,
 					grade = GradeForPercent(score / 100, failed),
@@ -762,7 +811,7 @@ local function FinalizeCourseEntry()
 				if current.autoplay and current.autoplay[pn] then
 					out.autoplay = true
 				end
-				local ex = CourseEntryEx(pn, exDelta, totals)
+				local ex, exPts, exPoss = CourseEntryEx(pn, exDelta, totals)
 				if ex ~= nil then
 					out.exScore = ex
 				end
@@ -770,25 +819,27 @@ local function FinalizeCourseEntry()
 				if mods and mods.ShowExScore then
 					out.displayEx = true
 				end
-				-- Cumulative course figures through this entry's end (P 3.7): the plain
-				-- cumulative reads -- SL's helpers already span the Trail in course mode.
-				local soFar = Round(pss:GetPercentDancePoints() * 100, 2)
+				-- Cumulative course score THROUGH this entry's end (P 3.7): actual /
+				-- possible-so-far. GetPercentDancePoints divides by the WHOLE course's possible,
+					-- so mid-course it reads far too low (0.58 after one 100% song of four); this
+					-- ratio never touches the trail radar, so it is right for random courses too.
+				local curPoss = pss:GetCurrentPossibleDancePoints()
+				local soFar = (type(curPoss) == "number" and curPoss > 0)
+					and Round(pss:GetActualDancePoints() / curPoss * 100, 2) or 0
 				out.courseScoreSoFar = soFar
-				-- Random ("secret") courses have no trail radar: the engine returns
-				-- RADAR_VAL_UNKNOWN (-1) for every category rather than compute values
-				-- that change each regeneration (Trail.cpp GetRadarValues). That drives
-				-- CalculateExScore's trail-wide possible negative and its clamp yields a
-				-- bogus 0.00 (SL's own course eval shows the same) -- omit the cumulative
-				-- EX instead. Per-entry EX (the entry's own chart radar) is unaffected.
+				-- Cumulative EX so far: accumulate each entry's EX points/possible into the
+				-- run (per-player). The entry's own chart radar is valid even for random
+				-- courses, so this is correct where the old trail-wide CalculateExScore was
+				-- bogus (RADAR_VAL_UNKNOWN) and had to be omitted.
 				local exSoFar = nil
-				local okR, trailTaps = pcall(function()
-					return ctx.trails[pn]:GetRadarValues()
-						:GetValue("RadarCategory_TapsAndHolds")
-				end)
-				if okR and type(trailTaps) == "number" and trailTaps > 0 then
-					local okCum, cumEx = pcall(CalculateExScore, PlayerEnum(pn))
-					if okCum and type(cumEx) == "number" then
-						exSoFar = Round(cumEx, 2)
+				if exPts ~= nil and exPoss ~= nil then
+					ctx.exAccum = ctx.exAccum or {}
+					local acc = ctx.exAccum[pn] or { points = 0, possible = 0 }
+					acc.points = acc.points + exPts
+					acc.possible = acc.possible + exPoss
+					ctx.exAccum[pn] = acc
+					if acc.possible > 0 then
+						exSoFar = math.max(0, math.floor(acc.points / acc.possible * 10000) / 100)
 						out.courseExScoreSoFar = exSoFar
 					end
 				end
@@ -881,7 +932,7 @@ local function BeginCourseEntry(ctx, index0, players)
 		end
 	end
 
-	Emit("song_start", {
+	current.startBody = Emit("song_start", {
 		play = current.play,
 		songId = topSongId,
 		title = Truncate(entrySong:GetDisplayMainTitle(), 80),
@@ -1108,7 +1159,7 @@ local function OnGameplayStart()
 	else
 		session.play = session.play + 1
 		current = { play = session.play, topSongId = topSongId, restartCount = 0 }
-		Emit("song_start", {
+		current.startBody = Emit("song_start", {
 			play = current.play,
 			songId = topSongId,
 			title = Truncate(song:GetDisplayMainTitle(), 80),
@@ -1346,24 +1397,123 @@ local ZERO_EARLY = { W0 = 0, W1 = 0, W2 = 0, W3 = 0, W4 = 0, W5 = 0 }
 -- (sequential_offsets / column_judgments, R §8b); for a course that stage storage spans
 -- every entry (a course is one stage), so the same mapping is exact course-wide.
 
--- offsets: SL sequential_offsets {musicSecond, offsetSeconds|"Miss"}; a miss is the
--- 1-element entry [timeCs] (JsonEncode cannot emit null in arrays). Returns the protocol
--- offset array plus the largest timeCs seen (course scatter x-scaling, R §15d).
+-- offsets: SL sequential_offsets {musicSecond, offsetSeconds|"Miss", is_autohit}; a miss
+-- is the 1-element entry [timeCs] (JsonEncode cannot emit null in arrays). Returns the
+-- protocol offset array plus the largest timeCs seen (course scatter x-scaling, R §16c).
+-- Cap the per-player offset count so a very long chart's song_detail stays under the
+-- 512 KB frame cap (SL stores one sequential_offsets entry PER NOTE -- an hour-long chart
+-- is ~28k, ~390 KB, and a 7-hour chart is multiple MB, which the EBS rejects, dropping the
+-- whole detail). Only the SCATTER is sampled: the histogram field carries exact 1 ms bins
+-- over every hit, so the histogram pane and every timing statistic are exact at any chart
+-- length, and the dots just get proportionally sparser.
+local MAX_OFFSETS = 6000
+-- npsPerMeasure is one value per measure -> also unbounded with song length (a multi-hour
+-- song has 10k+ measures). Pooled to a bucket mean (see DetailFor); the overlay maps
+-- measure index -> x proportionally (charts.ts drawTimeline), so the density stays aligned.
+local MAX_NPS = 3000
+
+-- Returns offsets (the capped scatter sample), maxCs (scatter x-scale) and histogram
+-- (EXACT 1 ms bins over every hit, PROTOCOL.md 3.10). The histogram is what the timing
+-- statistics are computed from, so mean/sd/max stay exact however long the chart is --
+-- only the scatter dots are ever sampled.
 local function MapOffsets(storage)
 	local offsets, maxCs = {}, 0
+	local bins, minMs, maxMs, missTotal = {}, nil, nil, 0
 	if type(storage.sequential_offsets) == "table" then
-		for _, entry in ipairs(storage.sequential_offsets) do
+		local seq = storage.sequential_offsets
+		local n = #seq
+		-- Pass 1: scan every entry for maxCs (scatter x-scale), hit/miss counts, and the
+		-- exact histogram. Bins are built from ALL hits, never from the sample.
+		local missCount, hitCount = 0, 0
+		for i = 1, n do
+			local entry = seq[i]
 			local timeCs = math.floor((entry[1] or 0) * 100 + 0.5)
 			if timeCs > maxCs then maxCs = timeCs end
 			local off = entry[2]
 			if off == "Miss" then
-				offsets[#offsets + 1] = { timeCs }
+				missCount = missCount + 1
 			elseif type(off) == "number" then
-				offsets[#offsets + 1] = { timeCs, Round(off * 1000, 0) }
+				hitCount = hitCount + 1
+				-- SL 5.9.0 marks engine-hit notes with a third element, and its own Pane5
+				-- leaves them out of the histogram and the stats (R 16b). Dance never sets
+				-- the flag; this is about staying byte-faithful to SL, not a visible fix.
+				-- They stay in the scatter (SL draws them) and keep their place in the hit
+				-- budget, so the entry cap holds no matter what the flag is set on.
+				if entry[3] ~= true then
+					local ms = Round(off * 1000, 0)
+					-- Windows can be scaled by mods, but a full second off is not a judgment;
+					-- clamping bounds counts at 2001 entries (the protocol's max).
+					if ms < -1000 then ms = -1000 elseif ms > 1000 then ms = 1000 end
+					bins[ms] = (bins[ms] or 0) + 1
+					if minMs == nil or ms < minMs then minMs = ms end
+					if maxMs == nil or ms > maxMs then maxMs = ms end
+				end
+			end
+		end
+		missTotal = missCount
+		-- Misses are the countable judgment (viewers compare the red ticks to the exact
+		-- "Miss N"), so keep every miss and stride only the hits, keeping the total <= the
+		-- cap. Degenerate valve: if misses alone meet the cap, the misses are strided instead
+		-- and the hits are dropped -- see the branch below for why striding everything is wrong.
+		local missStride, hitStride = 1, 1
+		if missCount >= MAX_OFFSETS then
+			-- Degenerate: misses alone meet or exceed the budget. Give the whole budget to the
+			-- misses (evenly strided) and drop every hit. Striding ALL entries instead (the
+			-- previous valve) keeps misses only at their natural density -- ~145 of a 250k-note
+			-- chart's 6000 misses -- and keeps ZERO of them whenever the stride shares a factor
+			-- with the chart's miss spacing, so a heavily-missed marathon showed no red ticks at
+			-- all. Misses are the countable judgment; the hit dots are decorative at this density.
+			missStride = math.ceil(missCount / MAX_OFFSETS)
+			hitStride = 0 -- sentinel: drop every hit (math.huge would break the modulo)
+		else
+			local hitBudget = MAX_OFFSETS - missCount
+			hitStride = (hitCount > hitBudget) and math.ceil(hitCount / hitBudget) or 1
+		end
+		-- Park-Miller LCG, seeded from the note count: deterministic per chart (the same
+		-- play always yields the same sample) without touching math.random's global state.
+		-- Products stay under 2^53, so this is exact in both Lua 5.1 and 5.4 doubles.
+		local rngState = (n % 2147483646) + 1
+		-- Pass 2: emit in play order. missStride is 1 unless the valve fired, so the normal
+		-- case still keeps EVERY miss. Hits are sampled one per stride group at a
+		-- pseudo-random position rather than always the first: a fixed stride phase-locks
+		-- with periodic charts (a 16-note pattern sampled every 32nd note can report a mean
+		-- offset that is 6 ms off), which is exactly the bias the scatter is read for.
+		local hitSeen, missSeen, pick = 0, 0, 0
+		for i = 1, n do
+			local entry = seq[i]
+			local timeCs = math.floor((entry[1] or 0) * 100 + 0.5)
+			local off = entry[2]
+			if off == "Miss" then
+				if missSeen % missStride == 0 then
+					offsets[#offsets + 1] = { timeCs }
+				end
+				missSeen = missSeen + 1
+			elseif type(off) == "number" then
+				if hitStride > 0 then
+					local slot = hitSeen % hitStride
+					if slot == 0 and hitStride > 1 then
+						rngState = (rngState * 16807) % 2147483647
+						pick = rngState % hitStride
+					end
+					if slot == pick then
+						offsets[#offsets + 1] = { timeCs, Round(off * 1000, 0) }
+					end
+				end
+				hitSeen = hitSeen + 1
 			end
 		end
 	end
-	return offsets, maxCs
+	-- Dense counts from the lowest bin up, so the wire carries one number per ms rather
+	-- than a key/value pair. No hits at all is a valid, empty histogram (JsonEncode emits
+	-- [] for an empty table) -- misses are still exact, which is what the valve needs.
+	local counts = {}
+	if minMs ~= nil then
+		for ms = minMs, maxMs do
+			counts[#counts + 1] = bins[ms] or 0
+		end
+	end
+	local histogram = { fromMs = minMs or 0, counts = counts, misses = missTotal }
+	return offsets, maxCs, histogram
 end
 
 -- per-column judgments: SL column_judgments (one table per column). Always returns at
@@ -1394,7 +1544,9 @@ local function DetailFor(pn, pss)
 	local storage = current.storage[pn] or {}
 	local out = {}
 
-	out.offsets = MapOffsets(storage)
+	local offsets, _, histogram = MapOffsets(storage)
+	out.offsets = offsets
+	out.histogram = histogram
 	out.columns = MapColumns(storage)
 
 	-- life line: engine binding, 100 samples
@@ -1411,12 +1563,26 @@ local function DetailFor(pn, pss)
 	end
 	out.lifeRecord = life
 
-	-- density graph: SL chart parser output
+	-- density graph: SL chart parser output. One value per measure -> subsample to MAX_NPS
+	-- so a multi-hour chart's density stays within the frame cap (see MAX_OFFSETS rationale).
 	local streams = SL[pn] and SL[pn].Streams
 	local nps = {}
 	if streams and type(streams.NPSperMeasure) == "table" then
-		for _, v in ipairs(streams.NPSperMeasure) do
-			nps[#nps + 1] = Round(math.max(0, v or 0), 1)
+		local src = streams.NPSperMeasure
+		local n = #src
+		local stride = (n > MAX_NPS) and math.ceil(n / MAX_NPS) or 1
+		-- Mean per bucket, not "every Nth measure": the density graph is an area, and a
+		-- fixed stride phase-locks with periodic charts -- a 1-in-5 burst pattern renders
+		-- as a flat 8 or a flat 24 depending on where the stride lands. The bucket mean is
+		-- the correct anti-aliased downsample and keeps the index -> x mapping the overlay
+		-- relies on. peakNps stays the engine's true peak, so peaks still read correctly.
+		for i = 1, n, stride do
+			local sum, count = 0, 0
+			for j = i, math.min(n, i + stride - 1) do
+				sum = sum + math.max(0, src[j] or 0)
+				count = count + 1
+			end
+			nps[#nps + 1] = Round(sum / count, 1)
 		end
 	end
 	out.npsPerMeasure = nps
@@ -1476,14 +1642,15 @@ end
 
 -- Whole-course reduced detail (PROTOCOL.md §3.10 "Course detail"). A course is one SL
 -- stage, so current.storage[pn] spans every entry: the offset histogram, timing stats and
--- per-column judgments are exact course-wide. The scatter's musicSecond resets each entry
--- (GetCurMusicSeconds, R §15d), so graphMeta scales x to the largest timeCs seen. The
--- per-chart panes (NPS density, life line, stream breakdown) do not map to a multi-song
--- course and are omitted; mods are constant across the course and kept. Assigns the
--- forward-declared upvalue that OnEvaluationNonstop calls.
+-- per-column judgments are exact course-wide. The scatter's seconds run continuously over
+-- the whole course -- SL adds the preceding entries' lengths to every stored second in
+-- course mode (R §16c, correcting §15d) -- so graphMeta scales x to the largest timeCs
+-- seen, which is the course length. The per-chart panes (NPS density, life line, stream
+-- breakdown) do not map to a multi-song course and are omitted; mods are constant across
+-- the course and kept. Assigns the forward-declared upvalue OnEvaluationNonstop calls.
 function CourseDetailFor(pn)
 	local storage = current.storage[pn] or {}
-	local offsets, maxCs = MapOffsets(storage)
+	local offsets, maxCs, histogram = MapOffsets(storage)
 	local totalSec = Round(maxCs / 100, 1)
 	local meta = {
 		firstSecond = 0,
@@ -1496,6 +1663,7 @@ function CourseDetailFor(pn)
 	end
 	local out = {
 		offsets = offsets,
+		histogram = histogram,
 		columns = MapColumns(storage),
 		lifeRecord = {},
 		npsPerMeasure = {},
@@ -1570,6 +1738,19 @@ local EVAL_SCREENS = {
 	ScreenEvaluationNonstop = true,
 }
 
+-- Song/course selection wheels. Landing on one with a play still "in progress" means the
+-- player abandoned that play (backed out). We normally catch that on the direct
+-- gameplay->non-eval edge below, but some hardware back-outs transit an intermediate screen,
+-- so that edge is not always the one OnScreenChanged observes (found in live course testing:
+-- the aborted entry stayed open and the next start folded into the same course). Arriving
+-- back at a wheel with an open play is the reliable fallback signal. A normal finish sets
+-- current.completed first (OnEvaluation/FinalizeCourseEntry), so this never fires on a
+-- completed play; a restart stays on ScreenGameplay, so it never fires there either.
+local ABANDON_SCREENS = {
+	ScreenSelectMusic = true,
+	ScreenSelectCourse = true,
+}
+
 local function OnScreenChanged()
 	local screen = SCREENMAN:GetTopScreen()
 	local name = screen and screen:GetName() or ""
@@ -1577,13 +1758,15 @@ local function OnScreenChanged()
 		return
 	end
 	prevScreen, curScreen = curScreen, name
+	Log("DIAG screen " .. tostring(prevScreen) .. " -> " .. tostring(name))
 
-	-- Escaping out of gameplay without reaching evaluation abandons the play:
-	-- tell the EBS so the row doesn't stay "playing" forever. For a course this
-	-- aborts only the entry in progress (later entries never start).
-	-- Restarts don't trip this (gameplay→gameplay keeps the same screen name).
-	if prevScreen == "ScreenGameplay" and not EVAL_SCREENS[name]
-		and session and current and not current.completed then
+	-- Escaping out of gameplay without reaching evaluation abandons the play: tell the EBS
+	-- so the row doesn't stay "playing" forever. For a course this aborts only the entry in
+	-- progress (later entries never start). Two triggers: the direct gameplay->non-eval edge,
+	-- and (fallback) arriving back at a selection wheel with a play still open when that
+	-- direct edge was missed. Restarts don't trip this (gameplay->gameplay keeps curScreen).
+	if session and current and not current.completed
+		and ((prevScreen == "ScreenGameplay" and not EVAL_SCREENS[name]) or ABANDON_SCREENS[name]) then
 		current.completed = true
 		Emit("song_abort", { play = current.play, songId = current.topSongId })
 	end

@@ -32,10 +32,18 @@ Requires ITGmania ≥ 1.2.0 and Simply Love ≥ 5.8.1.
 | Autoplay detection: a song watched under autoplay is flagged so the overlay can dim it and leave it out of your session average — read per side and per attempt | 0.2.0 |
 | Course & marathon support: every song in a course streams as its own play with per-song score, EX, grade, and judgments, plus the running course total at each song's start and end, and one whole-course evaluation detail (timing offsets + per-column judgments) at the end (ITG and FA+ modes) | 0.2.0 |
 | Tournament mode: `TournamentKey=` joins the machine into an event-wide score feed; optional `MachineId=` label (defaults to the machine profile's ID) | 0.2.0 |
+| Exact timing statistics and offset histogram on a song of any length -- a marathon's mean/median/standard deviation/worst hit are counted over every note, and only the scatter's dots are sampled | 0.2.0 |
 
 ---
 
 ## [Unreleased]
+
+### Fixed
+- **A song in progress survives a stats-server restart.** If the server restarted (or lost
+  your connection's data) while you were mid-song, the overlay showed nothing for that song
+  until it ended -- on an hour-long marathon, an hour of blank overlay. When the module
+  reconnects it now re-announces the song you're playing (and its restart count), so live
+  updates pick up again right away.
 
 ### Added
 - Autoplay detection. When a chart is watched under **autoplay** instead of played, the
@@ -52,11 +60,12 @@ Requires ITGmania ≥ 1.2.0 and Simply Love ≥ 5.8.1.
   the whole course) so the overlay's course header opens a course-wide breakdown; the
   individual songs inside a course still have no per-song detail view, because the game
   keeps that data only for the course as a whole (so the density graph and stream breakdown
-  are omitted there). On **random courses** the running course *EX* total is left out: the game keeps no step totals for a
-  course it re-rolls every play (its own evaluation screen shows EX 0.00 there) — per-song
-  EX scores and the running ITG total still work. The `Debug=true` connection indicator
-  also appears on the course wheel, and picking courses right after boot connects the same
-  way the regular song wheel does.
+  are omitted there). The running course total is the average across the songs you've played
+  so far (not the whole course), and it works on **random / "re-rolled" courses** too —
+  including the running EX total, which is built up from each song's own results rather than
+  the course-wide totals the game can't provide for a re-rolled course. The `Debug=true`
+  connection indicator also appears on the course wheel, and picking courses right after boot
+  connects the same way the regular song wheel does.
 - **Tournament mode.** Add `TournamentKey=` to `itgstats.ini` (get a key from the event
   organizer, or request one on the stats server's tournament page) and your machine's
   plays join the event's combined score feed and leaderboard — on top of your own
@@ -73,6 +82,49 @@ Requires ITGmania ≥ 1.2.0 and Simply Love ≥ 5.8.1.
   percentages. Decided per player; if you use the standard ITG score nothing changes.
 
 ### Fixed
+- **Timing numbers on very long songs are now exact.** The mean, median, standard deviation
+  and worst-hit figures under a song's detail view used to be worked out from the same
+  thinned-down sample as the scatter dots, so on a marathon the "max error" was always
+  understated and the averages could drift. The module now sends an exact count of every
+  single hit alongside the dots, so those numbers -- and the histogram shape -- are right
+  no matter how long the song is. Only the scatter dots are still sampled.
+- The **note-density graph** on a very long song no longer flattens out. It used to keep
+  every Nth measure, which on a song with a repeating burst pattern could land on the
+  quiet measures every time (or the busy ones), drawing a flat line where the chart
+  actually alternates. It now averages each group of measures, so the shape is the real
+  one. The peak NPS figure is unchanged.
+- The sampled scatter dots on a very long song no longer **line up with the chart's own
+  rhythm**. Picking every Nth note could repeatedly land on the same beat of a repeating
+  pattern and make your timing look biased early or late when it wasn't; the module now
+  varies which note in each group it keeps.
+- In a course, failing one song no longer marks every later song in the run as failed for
+  that player. The game keeps a single fail flag for the whole course (a course counts as
+  one "stage"), so once you failed a song it stayed set for the rest of the course -- and the
+  module was copying that onto each following song's result. Each song's failed/passed status
+  is now measured for that song alone. (This only showed up when a course kept going after a
+  fail -- a two-player run where one player survives, or a fail-and-continue setting.)
+- On very long songs the red **miss markers** in the detail view are no longer thinned out by
+  the sampling used to keep the data small. Every miss is now shown, so the miss markers match
+  the miss count next to them; only the (far denser, uncountable) hit dots are sampled. On a
+  marathon with *thousands* of misses -- more than the detail view can carry on its own -- the
+  markers are now thinned evenly across the whole song instead of being cut down to a handful,
+  or, on some charts, vanishing altogether: a 250,000-note marathon played with a 5% miss rate
+  previously showed no red markers at all.
+- Very long songs now keep their end-of-song detail (the timing-offset histogram/scatter,
+  the density graph, and per-column judgments). Before, a long chart produced so many data
+  points -- the game records one timing per note and one density value per measure, tens of
+  thousands on a multi-hour song (the longest songs run 7+ hours / ~200,000 notes) -- that
+  the detail was too big for the stats server to accept, so it was dropped and that song's
+  graphs came up blank. The module now sends a representative sample of those points for
+  extreme-length charts, keeping the detail within the size limit no matter how long the
+  song is; the graphs look the same. The module also no longer attempts to send any
+  over-limit message the server would reject anyway.
+- Backing out of a song or a course entry now reliably ends that play. Before, some
+  back-outs (seen with courses) left the play stuck as "in progress," and starting the same
+  course again folded the new attempt into the old one so two separate runs looked like one
+  course. The module now also treats "landed back on the song/course wheel with a play still
+  going" as a back-out, so the play is closed no matter which way the game routes out of
+  gameplay.
 - The sample `itgstats.ini` (and the ini examples in the docs) no longer show `#` comments
   on the same line as a setting. The game's ini parser keeps everything after `=` as the
   value, so copying the old sample corrupted settings — `ShareProfileNames` silently read
