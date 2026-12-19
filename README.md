@@ -4,10 +4,14 @@ Streamers -- Jump to [module/README.md](module/README.md) for instructions, or t
 [wiki](https://github.com/xancara/ITGStats/wiki) for the full step-by-step setup with screenshots.
 Running an event? See the [Tournament organizer guide](https://github.com/xancara/ITGStats/wiki/Tournament-Organizer-Guide).
 
+Playing on the **Digital Dance** theme? Use [module/ITGStats-DD.lua](module/ITGStats-DD.lua) in
+`Themes/Digital Dance/Modules/` instead of `ITGStats.lua` - see the
+[Digital Dance install notes](https://github.com/xancara/ITGStats/wiki/Module-Installation#digital-dance-theme).
+
 [For Viewers](#For-Viewers)
 
 ---
-### A twitch extension and module for ITGmania 1.2.1+ and SimplyLove 5.8.1+
+### A twitch extension and module for ITGmania 1.2.1+ and SimplyLove 5.8.1+ (or Digital Dance 1.1.5+)
 
 <img width="952" height="668" alt="ITGStats-Screenshots" src="https://github.com/user-attachments/assets/c6541521-02ec-403a-b9b9-9b8c0fed710a" />
 

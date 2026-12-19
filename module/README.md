@@ -20,6 +20,18 @@ One self-contained file; nothing secret lives in it.
    **connecting...** (retrying with backoff), red **off** (dormant — check the
    messages/log for why).
 
+### Digital Dance theme
+
+Playing on [Digital Dance](https://codeberg.org/JNero/Digital-Dance-ITGMania) instead of
+Simply Love? Use **`ITGStats-DD.lua`** instead of `ITGStats.lua`, and copy it into
+`Themes/Digital Dance/Modules/` (create the folder if needed). Everything else above is the
+same: the same `Save/itgstats.ini`, the same `HttpAllowHosts` line, the same `Debug=true`
+indicator (on Digital Dance's song and course wheels). Checked against Digital Dance 1.1.5.
+
+Use one file per theme, never both in the same `Modules` folder: the Simply Love file
+mislabels judgments under Digital Dance (and the other way round), and two copies would
+send everything twice. If you switch between both themes, each theme gets its own file.
+
 `Save/itgstats.ini` reference. **`#` comments must sit on their own line** — the game's
 ini parser keeps everything after `=` as the value, so a comment placed after a setting
 corrupts it (`ShareProfileNames=1  # note` silently reads as *off*):

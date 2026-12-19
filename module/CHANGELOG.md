@@ -33,10 +33,21 @@ Requires ITGmania ≥ 1.2.0 and Simply Love ≥ 5.8.1.
 | Course & marathon support: every song in a course streams as its own play with per-song score, EX, grade, and judgments, plus the running course total at each song's start and end, and one whole-course evaluation detail (timing offsets + per-column judgments) at the end (ITG and FA+ modes) | 0.2.0 |
 | Tournament mode: `TournamentKey=` joins the machine into an event-wide score feed; optional `MachineId=` label (defaults to the machine profile's ID) | 0.2.0 |
 | Exact timing statistics and offset histogram on a song of any length -- a marathon's mean/median/standard deviation/worst hit are counted over every note, and only the scatter's dots are sampled | 0.2.0 |
+| Digital Dance theme support: a separate `ITGStats-DD.lua` for `Themes/Digital Dance/Modules/` with correct judgments, the EX display setting, and the wheel indicator on Digital Dance's screens | 0.2.0 |
 
 ---
 
 ## [Unreleased]
+
+### Added
+- **Digital Dance theme support.** Streamers on the Digital Dance theme now get their own
+  file, `ITGStats-DD.lua`, which goes in `Themes/Digital Dance/Modules/` instead of
+  `ITGStats.lua`. It does everything the Simply Love module does, adjusted for how Digital
+  Dance works: judgments are reported on the right windows (the Simply Love file would
+  shift them all by one under Digital Dance, showing every Fantastic as a blue Fantastic),
+  Digital Dance's *EX Score* display setting is honored live, and the `Debug=true` status
+  indicator and the session start happen on Digital Dance's song and course wheels.
+  Checked against Digital Dance 1.1.5. Use one file per theme, never both together.
 
 ### Fixed
 - **A song in progress survives a stats-server restart.** If the server restarted (or lost
